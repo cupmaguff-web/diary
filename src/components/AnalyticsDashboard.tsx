@@ -1,0 +1,835 @@
+import React, { useMemo, useState } from 'react';
+import { Database, Filter } from 'lucide-react';
+import {
+  COMPLAINT_STAGES,
+  FISCAL_QUARTERS,
+  GRANULARITY_LABELS,
+  MAHASHAKHA_LIST,
+  WORKLOAD_CATEGORIES,
+  getCategoryLabel,
+  getMahashakhaById,
+  getShakhaById,
+} from '../constants/orgStructure';
+import { seedSampleRecordsAdmin } from '../services/firestoreService';
+import {
+  ComplaintLog,
+  StaffProfile,
+  TimeGranularity,
+  WorkloadEntry,
+} from '../types/nvc';
+import {
+  BS_MONTHS,
+  addDaysBs,
+  formatBsDateNepali,
+  formatMinutesNepali,
+  getCurrentBsDate,
+  getDaysInBsMonth,
+  getFiscalQuarter,
+  parseBsDate,
+  toNepaliDigits,
+} from '../utils/nepaliBridge';
+import { NepaliDatePicker } from './NepaliDatePicker';
+import { NepalChoroplethMap } from './NepalChoroplethMap';
+
+interface AnalyticsDashboardProps {
+  profile: StaffProfile;
+  staffList: StaffProfile[];
+  workloads: WorkloadEntry[];
+  complaints: ComplaintLog[];
+  onRefresh: () => Promise<void>;
+}
+
+export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
+  profile,
+  staffList,
+  workloads,
+  complaints,
+  onRefresh,
+}) => {
+  const todayBs = getCurrentBsDate();
+  const parsedToday = parseBsDate(todayBs);
+
+  const [granularity, setGranularity] = useState<TimeGranularity>('monthly');
+  const [selectedYear, setSelectedYear] = useState<number>(parsedToday.year);
+  const [selectedMonth, setSelectedMonth] = useState<number>(parsedToday.month);
+  const [selectedQuarter, setSelectedQuarter] = useState<number>(
+    getFiscalQuarter(parsedToday.month)
+  );
+  const [selectedDate, setSelectedDate] = useState<string>(todayBs);
+
+  // Role-scoped hierarchy drill-down filters
+  const [filterMahashakha, setFilterMahashakha] = useState<string>('all');
+  const [filterShakha, setFilterShakha] = useState<string>('all');
+  const [filterOfficer, setFilterOfficer] = useState<string>('all');
+
+  const [heatmapMode, setHeatmapMode] = useState<'calendar' | 'matrix'>('calendar');
+  const [hoveredCell, setHoveredCell] = useState<string | null>(null);
+  const [seeding, setSeeding] = useState(false);
+
+  const availableShakhas = useMemo(() => {
+    if (profile.role === 'mahashakha') {
+      return getMahashakhaById(profile.mahashakhaId)?.shakhas || [];
+    }
+    if (profile.role === 'shakha') {
+      const s = getShakhaById(profile.shakhaId);
+      return s ? [s] : [];
+    }
+    if (filterMahashakha !== 'all') {
+      return getMahashakhaById(filterMahashakha)?.shakhas || [];
+    }
+    return MAHASHAKHA_LIST.flatMap((m) => m.shakhas);
+  }, [profile, filterMahashakha]);
+
+  const availableOfficers = useMemo(() => {
+    return staffList.filter((s) => {
+      if (profile.role === 'admin' && filterMahashakha !== 'all' && s.mahashakhaId !== filterMahashakha) {
+        return false;
+      }
+      if (filterShakha !== 'all' && s.shakhaId !== filterShakha) return false;
+      return true;
+    });
+  }, [staffList, profile.role, filterMahashakha, filterShakha]);
+
+  // Filter records by hierarchy + BS timeframe
+  const matchesHierarchy = (item: { mahashakhaId: string; shakhaId: string; officerId: string }) => {
+    if (profile.role === 'admin' && filterMahashakha !== 'all' && item.mahashakhaId !== filterMahashakha) {
+      return false;
+    }
+    if ((profile.role === 'admin' || profile.role === 'mahashakha') && filterShakha !== 'all' && item.shakhaId !== filterShakha) {
+      return false;
+    }
+    if (profile.role !== 'officer' && filterOfficer !== 'all' && item.officerId !== filterOfficer) {
+      return false;
+    }
+    return true;
+  };
+
+  const matchesTimePeriod = (bsDate: string, bsYear: number, bsMonth: number) => {
+    if (granularity === 'daily') {
+      return bsDate === selectedDate;
+    }
+    if (granularity === 'weekly') {
+      const weekStart = addDaysBs(selectedDate, -6);
+      return bsDate >= weekStart && bsDate <= selectedDate;
+    }
+    if (granularity === 'monthly') {
+      return bsYear === selectedYear && bsMonth === selectedMonth;
+    }
+    if (granularity === 'quarterly') {
+      const qDef = FISCAL_QUARTERS.find((q) => q.id === selectedQuarter);
+      return bsYear === selectedYear && (qDef ? qDef.months.includes(bsMonth) : true);
+    }
+    // annual
+    return bsYear === selectedYear;
+  };
+
+  const scopedWorkloads = useMemo(
+    () =>
+      workloads.filter(
+        (w) => matchesHierarchy(w) && matchesTimePeriod(w.bsDate, w.bsYear, w.bsMonth)
+      ),
+    [workloads, granularity, selectedYear, selectedMonth, selectedQuarter, selectedDate, filterMahashakha, filterShakha, filterOfficer]
+  );
+
+  const scopedComplaints = useMemo(
+    () =>
+      complaints.filter(
+        (c) => matchesHierarchy(c) && matchesTimePeriod(c.bsDate, c.bsYear, c.bsMonth)
+      ),
+    [complaints, granularity, selectedYear, selectedMonth, selectedQuarter, selectedDate, filterMahashakha, filterShakha, filterOfficer]
+  );
+
+  // All-time pending complaint balance in current hierarchy scope
+  const totalComplaintsInHierarchy = useMemo(
+    () => complaints.filter(matchesHierarchy),
+    [complaints, filterMahashakha, filterShakha, filterOfficer]
+  );
+
+  const kpis = useMemo(() => {
+    const totalTasks = scopedWorkloads.reduce((acc, w) => acc + (w.taskCount || 0), 0);
+    const totalMinutes = scopedWorkloads.reduce((acc, w) => acc + (w.durationMinutes || 0), 0);
+    const periodReceived = scopedComplaints.reduce((acc, c) => acc + (c.receivedCount || 0), 0);
+    const periodDisposed = scopedComplaints.reduce((acc, c) => acc + (c.disposedCount || 0), 0);
+    const allReceived = totalComplaintsInHierarchy.reduce((acc, c) => acc + (c.receivedCount || 0), 0);
+    const allDisposed = totalComplaintsInHierarchy.reduce((acc, c) => acc + (c.disposedCount || 0), 0);
+    const netPending = Math.max(0, allReceived - allDisposed);
+    return { totalTasks, totalMinutes, periodReceived, periodDisposed, netPending };
+  }, [scopedWorkloads, scopedComplaints, totalComplaintsInHierarchy]);
+
+  // Category Breakdown
+  const categoryStats = useMemo(() => {
+    const map = new Map<string, { tasks: number; minutes: number }>();
+    WORKLOAD_CATEGORIES.forEach((c) => map.set(c.id, { tasks: 0, minutes: 0 }));
+    scopedWorkloads.forEach((w) => {
+      const curr = map.get(w.category) || { tasks: 0, minutes: 0 };
+      curr.tasks += w.taskCount || 0;
+      curr.minutes += w.durationMinutes || 0;
+      map.set(w.category, curr);
+    });
+    return WORKLOAD_CATEGORIES.map((c) => ({
+      ...c,
+      tasks: map.get(c.id)?.tasks || 0,
+      minutes: map.get(c.id)?.minutes || 0,
+    }));
+  }, [scopedWorkloads]);
+
+  const maxCatMinutes = useMemo(
+    () => Math.max(1, ...categoryStats.map((c) => c.minutes)),
+    [categoryStats]
+  );
+
+  // Complaint Stage Pipeline
+  const stageStats = useMemo(() => {
+    const map = new Map<string, number>();
+    COMPLAINT_STAGES.forEach((s) => map.set(s.id, 0));
+    scopedComplaints.forEach((c) => {
+      map.set(c.stage, (map.get(c.stage) || 0) + (c.receivedCount || 0) + (c.disposedCount || 0));
+    });
+    scopedWorkloads.forEach((w) => {
+      if (w.category === 'complaint_investigation' && w.investigationStage) {
+        map.set(
+          w.investigationStage,
+          (map.get(w.investigationStage) || 0) + (w.taskCount || 0)
+        );
+      }
+    });
+    return COMPLAINT_STAGES.map((s) => ({
+      ...s,
+      count: map.get(s.id) || 0,
+    }));
+  }, [scopedComplaints, scopedWorkloads]);
+
+  const maxStageCount = useMemo(
+    () => Math.max(1, ...stageStats.map((s) => s.count)),
+    [stageStats]
+  );
+
+  // Trend Series depending on Granularity
+  const trendSeries = useMemo(() => {
+    const hierarchyWorkloads = workloads.filter(matchesHierarchy);
+    const hierarchyComplaints = complaints.filter(matchesHierarchy);
+
+    if (granularity === 'daily' || granularity === 'weekly') {
+      const days = Array.from({ length: 10 }, (_, idx) => addDaysBs(selectedDate, idx - 9));
+      return days.map((d) => {
+        const tasks = hierarchyWorkloads
+          .filter((w) => w.bsDate === d)
+          .reduce((a, b) => a + b.taskCount, 0);
+        const received = hierarchyComplaints
+          .filter((c) => c.bsDate === d)
+          .reduce((a, b) => a + b.receivedCount, 0);
+        const disposed = hierarchyComplaints
+          .filter((c) => c.bsDate === d)
+          .reduce((a, b) => a + b.disposedCount, 0);
+        const p = parseBsDate(d);
+        return {
+          label: `${BS_MONTHS[p.month - 1]?.slice(0, 3)} ${toNepaliDigits(p.day)}`,
+          tasks,
+          received,
+          disposed,
+        };
+      });
+    }
+
+    if (granularity === 'monthly' || granularity === 'quarterly') {
+      return BS_MONTHS.map((mName, idx) => {
+        const mNum = idx + 1;
+        const tasks = hierarchyWorkloads
+          .filter((w) => w.bsYear === selectedYear && w.bsMonth === mNum)
+          .reduce((a, b) => a + b.taskCount, 0);
+        const received = hierarchyComplaints
+          .filter((c) => c.bsYear === selectedYear && c.bsMonth === mNum)
+          .reduce((a, b) => a + b.receivedCount, 0);
+        const disposed = hierarchyComplaints
+          .filter((c) => c.bsYear === selectedYear && c.bsMonth === mNum)
+          .reduce((a, b) => a + b.disposedCount, 0);
+        return { label: mName, tasks, received, disposed };
+      });
+    }
+
+    // Annual across 2080..2086
+    return [2080, 2081, 2082, 2083, 2084, 2085].map((yr) => {
+      const tasks = hierarchyWorkloads
+        .filter((w) => w.bsYear === yr)
+        .reduce((a, b) => a + b.taskCount, 0);
+      const received = hierarchyComplaints
+        .filter((c) => c.bsYear === yr)
+        .reduce((a, b) => a + b.receivedCount, 0);
+      const disposed = hierarchyComplaints
+        .filter((c) => c.bsYear === yr)
+        .reduce((a, b) => a + b.disposedCount, 0);
+      return { label: toNepaliDigits(yr), tasks, received, disposed };
+    });
+  }, [workloads, complaints, granularity, selectedDate, selectedYear, filterMahashakha, filterShakha, filterOfficer]);
+
+  const maxTrendVal = useMemo(
+    () =>
+      Math.max(
+        1,
+        ...trendSeries.flatMap((t) => [t.tasks, t.received, t.disposed])
+      ),
+    [trendSeries]
+  );
+
+  // Annual BS Calendar Heatmap data (12 months x up to 32 days)
+  const calendarHeatmapData = useMemo(() => {
+    const map = new Map<string, { tasks: number; minutes: number }>();
+    workloads
+      .filter((w) => matchesHierarchy(w) && w.bsYear === selectedYear)
+      .forEach((w) => {
+        const key = `${w.bsMonth}-${w.bsDay}`;
+        const curr = map.get(key) || { tasks: 0, minutes: 0 };
+        curr.tasks += w.taskCount;
+        curr.minutes += w.durationMinutes;
+        map.set(key, curr);
+      });
+    let maxMins = 1;
+    map.forEach((v) => {
+      if (v.minutes > maxMins) maxMins = v.minutes;
+    });
+    return { map, maxMins };
+  }, [workloads, selectedYear, filterMahashakha, filterShakha, filterOfficer]);
+
+  // Officer x Category Matrix Heatmap
+  const officerMatrix = useMemo(() => {
+    const byOfficer = new Map<
+      string,
+      { name: string; shakha: string; counts: Record<string, number>; totalMinutes: number }
+    >();
+    scopedWorkloads.forEach((w) => {
+      if (!byOfficer.has(w.officerId)) {
+        byOfficer.set(w.officerId, {
+          name: w.officerName,
+          shakha: getShakhaById(w.shakhaId)?.name || '',
+          counts: {},
+          totalMinutes: 0,
+        });
+      }
+      const row = byOfficer.get(w.officerId)!;
+      row.counts[w.category] = (row.counts[w.category] || 0) + w.taskCount;
+      row.totalMinutes += w.durationMinutes;
+    });
+    return Array.from(byOfficer.values());
+  }, [scopedWorkloads]);
+
+  const handleSeedDemo = async () => {
+    setSeeding(true);
+    try {
+      await seedSampleRecordsAdmin(profile);
+      await onRefresh();
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  const scopeDescriptor =
+    profile.role === 'admin'
+      ? 'सम्पूर्ण केन्द्र (३ महाशाखा · १३ शाखा)'
+      : profile.role === 'mahashakha'
+      ? getMahashakhaById(profile.mahashakhaId)?.name || 'महाशाखा'
+      : profile.role === 'shakha'
+      ? getShakhaById(profile.shakhaId)?.name || 'शाखा'
+      : `${profile.fullName} (व्यक्तिगत कार्यविवरण)`;
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Controls */}
+      <div className="pb-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900">कार्यबोझ तथा उजुरी विश्लेषण ड्यासबोर्ड</h2>
+          <p className="text-xs text-slate-600 mt-0.5">
+            पहुँच क्षेत्र: <span className="font-semibold text-[#0F2942]">{scopeDescriptor}</span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {profile.role === 'admin' && (
+            <button
+              type="button"
+              onClick={handleSeedDemo}
+              disabled={seeding}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F2942] bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Database className="w-3.5 h-3.5" />
+              {seeding ? 'तथ्याङ्क थपिँदै...' : 'नमूना तथ्याङ्क थप्नुहोस्'}
+            </button>
+          )}
+
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+            {GRANULARITY_LABELS.map((g) => (
+              <button
+                key={g.id}
+                type="button"
+                onClick={() => setGranularity(g.id)}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                  granularity === g.id
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {g.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Filter Bar (BS Timeframe + Role Hierarchy) */}
+      <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-end gap-4">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 pb-2">
+          <Filter className="w-3.5 h-3.5 text-[#0F2942]" />
+          <span>फिल्टर:</span>
+        </div>
+
+        {(granularity === 'daily' || granularity === 'weekly') && (
+          <div className="w-60">
+            <NepaliDatePicker
+              id="dash-date-filter"
+              label={granularity === 'daily' ? 'लक्षित मिति (वि.सं.)' : 'अन्तिम मिति (७ दिन)'}
+              value={selectedDate}
+              onChange={setSelectedDate}
+            />
+          </div>
+        )}
+
+        {(granularity === 'monthly' || granularity === 'quarterly' || granularity === 'annual') && (
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">वर्ष (वि.सं.)</label>
+            <select
+              value={selectedYear}
+              onChange={(e) => setSelectedYear(Number(e.target.value))}
+              className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-[#0F2942]"
+            >
+              {Array.from({ length: 11 }, (_, i) => 2080 + i).map((yr) => (
+                <option key={yr} value={yr}>
+                  वि.सं. {toNepaliDigits(yr)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {granularity === 'monthly' && (
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">महिना</label>
+            <select
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(Number(e.target.value))}
+              className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-[#0F2942]"
+            >
+              {BS_MONTHS.map((m, idx) => (
+                <option key={m} value={idx + 1}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {granularity === 'quarterly' && (
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">त्रैमासिक (आ.व.)</label>
+            <select
+              value={selectedQuarter}
+              onChange={(e) => setSelectedQuarter(Number(e.target.value))}
+              className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-[#0F2942]"
+            >
+              {FISCAL_QUARTERS.map((q) => (
+                <option key={q.id} value={q.id}>
+                  {q.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {profile.role === 'admin' && (
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">महाशाखा</label>
+            <select
+              value={filterMahashakha}
+              onChange={(e) => {
+                setFilterMahashakha(e.target.value);
+                setFilterShakha('all');
+                setFilterOfficer('all');
+              }}
+              className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-[#0F2942]"
+            >
+              <option value="all">सबै महाशाखा</option>
+              {MAHASHAKHA_LIST.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {(profile.role === 'admin' || profile.role === 'mahashakha') && (
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">शाखा</label>
+            <select
+              value={filterShakha}
+              onChange={(e) => {
+                setFilterShakha(e.target.value);
+                setFilterOfficer('all');
+              }}
+              className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-[#0F2942]"
+            >
+              <option value="all">सबै शाखा</option>
+              {availableShakhas.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {profile.role !== 'officer' && (
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">अधिकृत</label>
+            <select
+              value={filterOfficer}
+              onChange={(e) => setFilterOfficer(e.target.value)}
+              className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-[#0F2942]"
+            >
+              <option value="all">सबै अधिकृत</option>
+              {availableOfficers.map((o) => (
+                <option key={o.uid} value={o.uid}>
+                  {o.fullName}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+
+      {/* 4-Column KPI Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-lg divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">सम्पादित कुल कार्य संख्या</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
+            {toNepaliDigits(kpis.totalTasks)}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-1">
+            छानिएको अवधि · {toNepaliDigits(scopedWorkloads.length)} अभिलेख
+          </p>
+        </div>
+
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">लगानी भएको कुल कार्य समय</p>
+          <p className="text-2xl font-bold text-[#0F2942] mt-1.5 tabular-nums">
+            {formatMinutesNepali(kpis.totalMinutes)}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+            औसत{' '}
+            {kpis.totalTasks > 0
+              ? toNepaliDigits(Math.round(kpis.totalMinutes / kpis.totalTasks))
+              : '०'}{' '}
+            मिनेट प्रति कार्य
+          </p>
+        </div>
+
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">अवधिगत उजुरी (प्राप्त / फर्छ्यौट)</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
+            {toNepaliDigits(kpis.periodReceived)}{' '}
+            <span className="text-slate-400 font-normal">/</span>{' '}
+            <span className="text-emerald-700">{toNepaliDigits(kpis.periodDisposed)}</span>
+          </p>
+          <p className="text-[11px] text-slate-500 mt-1">
+            अवधि भित्रको प्राप्ति र फर्छ्यौट
+          </p>
+        </div>
+
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">जिम्मेवारीमा रहेको बाँकी उजुरी</p>
+          <p className="text-2xl font-bold text-red-700 mt-1.5 tabular-nums">
+            {toNepaliDigits(kpis.netPending)}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-1">
+            खुद संचित बाँकी (प्राप्त − फर्छ्यौट)
+          </p>
+        </div>
+      </div>
+
+      {/* Charts Row: Time Series + Category Breakdown */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                समयावधि अनुसार कार्य तथा उजुरी प्रवृत्ति
+              </h3>
+              <p className="text-xs text-slate-500">
+                सम्पादित कार्य, प्राप्त उजुरी र फर्छ्यौटको तुलनात्मक दृश्य
+              </p>
+            </div>
+            <div className="flex items-center gap-3 text-[11px] text-slate-600">
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 bg-[#0F2942] inline-block rounded-xs" /> कार्य
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 bg-red-600 inline-block rounded-xs" /> प्राप्त उजुरी
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 bg-emerald-600 inline-block rounded-xs" /> फर्छ्यौट
+              </span>
+            </div>
+          </div>
+
+          <div className="pt-2 overflow-x-auto">
+            <div className="min-w-[500px] h-56 flex items-end gap-2 border-b border-slate-200 pb-2 px-1">
+              {trendSeries.map((pt) => {
+                const hTasks = Math.round((pt.tasks / maxTrendVal) * 165);
+                const hRec = Math.round((pt.received / maxTrendVal) * 165);
+                const hDis = Math.round((pt.disposed / maxTrendVal) * 165);
+                return (
+                  <div key={pt.label} className="flex-1 flex flex-col items-center gap-1.5 group">
+                    <div className="flex items-end gap-1 h-44 w-full justify-center">
+                      <div
+                        title={`कार्य: ${pt.tasks}`}
+                        style={{ height: `${Math.max(pt.tasks > 0 ? 4 : 0, hTasks)}px` }}
+                        className="w-2.5 bg-[#0F2942] rounded-t-xs transition-all"
+                      />
+                      <div
+                        title={`प्राप्त उजुरी: ${pt.received}`}
+                        style={{ height: `${Math.max(pt.received > 0 ? 4 : 0, hRec)}px` }}
+                        className="w-2.5 bg-red-600 rounded-t-xs transition-all"
+                      />
+                      <div
+                        title={`फर्छ्यौट: ${pt.disposed}`}
+                        style={{ height: `${Math.max(pt.disposed > 0 ? 4 : 0, hDis)}px` }}
+                        className="w-2.5 bg-emerald-600 rounded-t-xs transition-all"
+                      />
+                    </div>
+                    <span className="text-[10px] text-slate-600 text-center truncate max-w-full">
+                      {pt.label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">कार्य श्रेणी अनुसार समय वितरण</h3>
+            <p className="text-xs text-slate-500">७ मुख्य कार्यक्षेत्रमा खर्च भएको समय र कार्य संख्या</p>
+          </div>
+          <div className="space-y-3">
+            {categoryStats.map((c) => {
+              const pct = Math.round((c.minutes / maxCatMinutes) * 100);
+              return (
+                <div key={c.id} className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-800">{c.label}</span>
+                    <span className="text-slate-600 tabular-nums">
+                      {toNepaliDigits(c.tasks)} कार्य · {formatMinutesNepali(c.minutes)}
+                    </span>
+                  </div>
+                  <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{ width: `${pct}%`, backgroundColor: c.color }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Complaint Stage Pipeline */}
+      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+        <div>
+          <h3 className="text-sm font-bold text-slate-900">
+            उजुरी छानविन प्रक्रियागत चरण विश्लेषण
+          </h3>
+          <p className="text-xs text-slate-500">
+            उजुरी इन्ट्री, बैठक पेश, माइन्युट, पत्राचार, टीप्पणी पेश र निर्णय कार्यान्वयनको अवस्था
+          </p>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+          {stageStats.map((st, idx) => {
+            const pct = Math.round((st.count / maxStageCount) * 100);
+            return (
+              <div
+                key={st.id}
+                className="border border-slate-200 rounded-md p-3 bg-slate-50/50 flex flex-col justify-between gap-2"
+              >
+                <div className="text-[11px] font-medium text-slate-600 leading-snug">
+                  {toNepaliDigits(idx + 1)}. {st.shortLabel}
+                </div>
+                <div className="space-y-1">
+                  <div className="text-lg font-bold text-slate-900 tabular-nums">
+                    {toNepaliDigits(st.count)}
+                  </div>
+                  <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#0F2942] rounded-full"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Activity Heatmap Section */}
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">कार्यबोझ घनत्व तापचित्र (Heatmap)</h3>
+            <p className="text-xs text-slate-500">
+              {heatmapMode === 'calendar'
+                ? `वि.सं. ${toNepaliDigits(selectedYear)} को दैनिक कार्यसम्पादन घनत्व (१२ महिना × ३२ दिन)`
+                : 'अधिकृत र कार्य श्रेणी बीचको कार्यबोझ वितरण म्याट्रिक्स'}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+            <button
+              type="button"
+              onClick={() => setHeatmapMode('calendar')}
+              className={`px-3 py-1 text-xs font-medium rounded ${
+                heatmapMode === 'calendar' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              पात्रो तापचित्र (BS)
+            </button>
+            {profile.role !== 'officer' && (
+              <button
+                type="button"
+                onClick={() => setHeatmapMode('matrix')}
+                className={`px-3 py-1 text-xs font-medium rounded ${
+                  heatmapMode === 'matrix' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                अधिकृत म्याट्रिक्स
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="p-5 overflow-x-auto">
+          {heatmapMode === 'calendar' ? (
+            <div className="space-y-3 min-w-[700px]">
+              {hoveredCell && (
+                <div className="text-xs font-medium text-[#0F2942] bg-slate-50 border border-slate-200 rounded px-3 py-1.5 inline-block">
+                  {hoveredCell}
+                </div>
+              )}
+              <div className="space-y-1">
+                {BS_MONTHS.map((mName, mIdx) => {
+                  const mNum = mIdx + 1;
+                  const daysInM = getDaysInBsMonth(selectedYear, mNum);
+                  return (
+                    <div key={mName} className="flex items-center gap-2">
+                      <span className="w-16 text-[11px] font-medium text-slate-600 shrink-0">
+                        {mName}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {Array.from({ length: 32 }, (_, dIdx) => {
+                          const dayNum = dIdx + 1;
+                          if (dayNum > daysInM) {
+                            return <div key={dIdx} className="w-4 h-4" />;
+                          }
+                          const cell = calendarHeatmapData.map.get(`${mNum}-${dayNum}`);
+                          const mins = cell?.minutes || 0;
+                          const ratio = mins / calendarHeatmapData.maxMins;
+                          const bg =
+                            mins === 0
+                              ? 'bg-slate-100'
+                              : ratio > 0.75
+                              ? 'bg-[#0F2942]'
+                              : ratio > 0.5
+                              ? 'bg-blue-700'
+                              : ratio > 0.25
+                              ? 'bg-blue-400'
+                              : 'bg-blue-200';
+                          const fullBs = `${selectedYear}-${String(mNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+                          const infoText = `${formatBsDateNepali(fullBs)}: ${toNepaliDigits(
+                            cell?.tasks || 0
+                          )} कार्य (${formatMinutesNepali(mins)})`;
+
+                          return (
+                            <div
+                              key={dIdx}
+                              title={infoText}
+                              onMouseEnter={() => setHoveredCell(infoText)}
+                              onMouseLeave={() => setHoveredCell(null)}
+                              className={`w-4 h-4 rounded-xs border border-white cursor-pointer ${bg}`}
+                            />
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : officerMatrix.length === 0 ? (
+            <p className="text-xs text-slate-500 text-center py-6">
+              छानिएको अवधिमा म्याट्रिक्स देखाउन पर्याप्त कार्य विवरण छैन।
+            </p>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-600">
+                  <th className="py-2 px-3">अधिकृत</th>
+                  {WORKLOAD_CATEGORIES.map((c) => (
+                    <th key={c.id} className="py-2 px-2 text-center font-medium">
+                      {c.label}
+                    </th>
+                  ))}
+                  <th className="py-2 px-3 text-right">कुल समय</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {officerMatrix.map((row) => (
+                  <tr key={row.name}>
+                    <td className="py-2.5 px-3">
+                      <div className="font-semibold text-slate-900">{row.name}</div>
+                      <div className="text-[11px] text-slate-500">{row.shakha}</div>
+                    </td>
+                    {WORKLOAD_CATEGORIES.map((c) => {
+                      const cnt = row.counts[c.id] || 0;
+                      const bg =
+                        cnt === 0
+                          ? 'bg-slate-50 text-slate-300'
+                          : cnt >= 6
+                          ? 'bg-[#0F2942] text-white'
+                          : cnt >= 3
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-blue-100 text-blue-900';
+                      return (
+                        <td key={c.id} className="py-2 px-2 text-center">
+                          <span
+                            className={`inline-block min-w-8 py-1 px-2 rounded font-semibold tabular-nums ${bg}`}
+                          >
+                            {toNepaliDigits(cnt)}
+                          </span>
+                        </td>
+                      );
+                    })}
+                    <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-slate-900 whitespace-nowrap">
+                      {formatMinutesNepali(row.totalMinutes)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* Nepal 77-District Choropleth Map */}
+      <NepalChoroplethMap workloads={scopedWorkloads} complaints={scopedComplaints} />
+    </div>
+  );
+};
